@@ -7,6 +7,8 @@ from dotenv import load_dotenv
 import os
 import re
 import json
+import time
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 load_dotenv()
 
@@ -15,9 +17,21 @@ app.secret_key = os.environ.get("SECRET_KEY", "super_secret_session_key")
 
 def resolve_database_url():
     configured = os.environ.get("DATABASE_URL", "").strip()
+    if not configured:
+        configured = os.environ.get("DATABASE_PRIVATE_URL", "").strip()
     if configured:
         if configured.startswith("postgres://"):
             configured = configured.replace("postgres://", "postgresql://", 1)
+        if configured.startswith("postgresql://") and "+psycopg2" not in configured.split("://", 1)[0]:
+            configured = configured.replace("postgresql://", "postgresql+psycopg2://", 1)
+        parsed = urlparse(configured)
+        if parsed.scheme.startswith("postgresql"):
+            query = parse_qs(parsed.query)
+            if "sslmode" not in query:
+                hostname = (parsed.hostname or "").lower()
+                public_host = hostname.endswith(".proxy.rlwy.net") or "railway.app" in hostname
+                query["sslmode"] = ["require" if public_host else "prefer"]
+                configured = urlunparse(parsed._replace(query=urlencode({k: v[0] for k, v in query.items()})))
         return configured
     app_dir = os.path.abspath(os.path.dirname(__file__))
     instance_dir = os.path.join(app_dir, "instance")
@@ -37,7 +51,10 @@ DATABASE_URL = resolve_database_url()
 
 app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True, "pool_recycle": 300}
+engine_options = {"pool_pre_ping": True, "pool_recycle": 300}
+if DATABASE_URL.startswith("postgresql"):
+    engine_options["connect_args"] = {"connect_timeout": 10}
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = engine_options
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)
 db = SQLAlchemy(app)
 
@@ -2903,36 +2920,49 @@ def seed_supplier_account(company_name, supplier_id, contact_person, email, phon
     ))
 
 def initialize_app():
-    with app.app_context():
-        ensure_user_schema()
-        seed_demo_data()
-        sync_low_stock_alerts()
-        if not User.query.filter_by(username="staff").first():
-            db.session.add(User(
-                username="staff",
-                password_hash=generate_password_hash("123"),
-                role="staff",
-                password_changed_at=None
-            ))
-        seed_supplier_account(
-            "Metro Meats Supply", "SUP-0001", "Juan Dela Cruz",
-            "orders@metromeats.ph", "+63 917 555 0101", "123 Industrial Ave, Quezon City",
-        )
-        seed_supplier_account(
-            "Fresh Harvest Trading", "SUP-0002", "Maria Santos",
-            "orders@freshharvest.ph", "+63 918 555 0202", "45 Farmers Market Rd, Makati",
-        )
-        seed_supplier_account(
-            "Golden Grain Co.", "SUP-0003", "Pedro Reyes",
-            "orders@goldengrain.ph", "+63 919 555 0303", "88 Grain Terminal, Pasig",
-        )
-        legacy_supplier = User.query.filter_by(username="supplier", role="supplier").first()
-        if legacy_supplier:
-            profile = UserProfile.query.filter_by(user_id=legacy_supplier.id).first()
-            company = profile.company_name if profile and profile.company_name else "Metro Meats Supply"
-            if not User.query.filter_by(username=company).first() or company == "supplier":
-                legacy_supplier.username = company if company != "supplier" else "Metro Meats Supply"
-        db.session.commit()
+    max_attempts = 10
+    delay_seconds = 3
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with app.app_context():
+                ensure_user_schema()
+                seed_demo_data()
+                sync_low_stock_alerts()
+                if not User.query.filter_by(username="staff").first():
+                    db.session.add(User(
+                        username="staff",
+                        password_hash=generate_password_hash("123"),
+                        role="staff",
+                        password_changed_at=None
+                    ))
+                seed_supplier_account(
+                    "Metro Meats Supply", "SUP-0001", "Juan Dela Cruz",
+                    "orders@metromeats.ph", "+63 917 555 0101", "123 Industrial Ave, Quezon City",
+                )
+                seed_supplier_account(
+                    "Fresh Harvest Trading", "SUP-0002", "Maria Santos",
+                    "orders@freshharvest.ph", "+63 918 555 0202", "45 Farmers Market Rd, Makati",
+                )
+                seed_supplier_account(
+                    "Golden Grain Co.", "SUP-0003", "Pedro Reyes",
+                    "orders@goldengrain.ph", "+63 919 555 0303", "88 Grain Terminal, Pasig",
+                )
+                legacy_supplier = User.query.filter_by(username="supplier", role="supplier").first()
+                if legacy_supplier:
+                    profile = UserProfile.query.filter_by(user_id=legacy_supplier.id).first()
+                    company = profile.company_name if profile and profile.company_name else "Metro Meats Supply"
+                    if not User.query.filter_by(username=company).first() or company == "supplier":
+                        legacy_supplier.username = company if company != "supplier" else "Metro Meats Supply"
+                db.session.commit()
+            print("Database initialized successfully.", flush=True)
+            return
+        except Exception as exc:
+            last_error = exc
+            print(f"Database init attempt {attempt}/{max_attempts} failed: {exc}", flush=True)
+            if attempt < max_attempts:
+                time.sleep(delay_seconds)
+    raise last_error
 
 initialize_app()
 
